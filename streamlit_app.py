@@ -1,288 +1,219 @@
-# app.py
-# -*- coding: utf-8 -*-
-"""
-App Streamlit: CRUD + Filtros por columna + Nueva fila + Editor + Exportar a Excel
-Base: SQLite (archivo local data.db)
+"""Streamlit app para consultar registros sanitarios del ISP por número de registro.
+
+La aplicación realiza webscraping sobre https://registrosanitario.ispch.gob.cl/ y
+arma una tabla con los resultados de varias consultas. También permite descargar
+los datos en Excel.
 """
 
-import streamlit as st
-import sqlite3
-import pandas as pd
+from __future__ import annotations
+
+import re
 from io import BytesIO
-from datetime import date, datetime
+from typing import Dict, List, Tuple
 
-# ----------------- CONFIG -----------------
-st.set_page_config(page_title="DB CRUD + Filtros + Export", layout="wide")
-DB_PATH = "data.db"            # Cambia si quieres otro archivo
-DEFAULT_TABLE = "personas"     # Tabla por defecto si no existe ninguna
+import pandas as pd
+import requests
+import streamlit as st
+from bs4 import BeautifulSoup
 
-# ----------------- DB UTILS -----------------
-@st.cache_resource
-def get_conn(path: str):
-    conn = sqlite3.connect(path, check_same_thread=False)
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+# ----------------- CONFIGURACIÓN -----------------
+st.set_page_config(
+    page_title="Registros sanitarios ISP", page_icon="📑", layout="wide"
+)
 
-def list_tables(conn):
-    q = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;"
-    return [r[0] for r in conn.execute(q).fetchall()]
-
-def ensure_demo_table(conn):
-    if not list_tables(conn):
-        conn.execute(f"""
-            CREATE TABLE {DEFAULT_TABLE} (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                nombre TEXT NOT NULL,
-                edad INTEGER,
-                email TEXT,
-                fecha_alta DATE,
-                activo INTEGER DEFAULT 1
-            );
-        """)
-        conn.commit()
-
-def get_schema(conn, table):
-    rows = conn.execute(f"PRAGMA table_info({table});").fetchall()
-    # cid, name, type, notnull, dflt_value, pk
-    schema = []
-    for cid, name, ctype, notnull, dflt_value, pk in rows:
-        schema.append({
-            "name": name,
-            "type": (ctype or "").upper(),
-            "notnull": bool(notnull),
-            "default": dflt_value,
-            "pk": bool(pk),
-        })
-    return schema
-
-def read_table(conn, table, where="", params=()):
-    q = f"SELECT * FROM {table} {where}"
-    return pd.read_sql_query(q, conn, params=params)
-
-def to_sql_value(v):
-    if isinstance(v, (datetime, date)):
-        return v.isoformat()
-    if isinstance(v, bool):
-        return 1 if v else 0
-    return v
-
-def guess_widget(col):
-    t = col["type"]
-    name = col["name"].lower()
-    if "DATE" in t or name.endswith(("_fecha", "_date")):
-        return "date"
-    if "INT" in t and not col["pk"]:
-        return "int"
-    if "REAL" in t or "FLOA" in t or "DOUB" in t or "NUMERIC" in t:
-        return "float"
-    if "BOOL" in t or name.startswith(("is_","es_")) or name in ("activo","enabled"):
-        return "bool"
-    if "TEXT" in t and any(k in name for k in ("desc","detalle","nota","observ")):
-        return "textarea"
-    return "text"
-
-# ----------------- APP -----------------
-st.title("Base de datos: filtros, alta, edición y exportación")
-
-conn = get_conn(DB_PATH)
-ensure_demo_table(conn)
-
-# Selector de tabla
-tables = list_tables(conn)
-tabla = st.sidebar.selectbox("Tabla", options=tables, index=0 if tables else None)
-
-if not tabla:
-    st.info("No hay tablas. Se creó una tabla de ejemplo automáticamente.")
-    st.stop()
-
-schema = get_schema(conn, tabla)
-pk_cols = [c["name"] for c in schema if c["pk"]]
-if not pk_cols:
-    st.warning("La tabla no tiene PRIMARY KEY. La edición necesita una PK para guardar cambios.")
-pk = pk_cols[0] if pk_cols else None
-
-# ----------------- FILTROS -----------------
-st.subheader("🔎 Consultar / Filtrar")
-with st.expander("Filtros por columna", expanded=True):
-    cols_ui = st.columns(5)
-    # Botón limpiar filtros
-    if cols_ui[0].button("🧹 Limpiar filtros"):
-        # limpia todas las claves de filtro en session_state
-        for c in schema:
-            k1 = f"f_enable_{c['name']}"
-            k2 = f"f_op_{c['name']}"
-            k3 = f"f_val_{c['name']}"
-            for k in (k1,k2,k3):
-                if k in st.session_state:
-                    del st.session_state[k]
-        st.rerun()
-
-    filters = []
-    params = []
-    # Construye filtros dinámicos
-    for col in schema:
-        name = col["name"]
-        ctype = col["type"]
-
-        enable = st.checkbox(f"Filtrar {name}", key=f"f_enable_{name}")
-        if not enable:
-            continue
-        # Operador y valor por tipo
-        if any(t in ctype for t in ["INT","REAL","NUMERIC","DOUB","FLOA"]):
-            op = st.selectbox(f"Operador ({name})", ["=", "!=", ">", ">=", "<", "<="], key=f"f_op_{name}")
-            val = st.number_input(f"Valor ({name})", key=f"f_val_{name}")
-            filters.append(f"{name} {op} ?")
-            params.append(val)
-        elif "DATE" in ctype or name.endswith(("_fecha","_date")):
-            op = st.selectbox(f"Operador ({name})", ["=", ">=", "<="], key=f"f_op_{name}")
-            val = st.date_input(f"Fecha ({name})", key=f"f_val_{name}")
-            filters.append(f"{name} {op} ?")
-            params.append(val.isoformat())
-        elif "BOOL" in ctype or name in ("activo","enabled") or name.startswith(("is_","es_")):
-            val = st.selectbox(f"Valor ({name})", [None, True, False], key=f"f_val_{name}")
-            if val is not None:
-                filters.append(f"{name} = ?")
-                params.append(1 if val else 0)
-        else:
-            op = st.selectbox(f"Operador ({name})", ["contiene", "=", "!="], key=f"f_op_{name}")
-            val = st.text_input(f"Valor ({name})", key=f"f_val_{name}")
-            if op == "contiene":
-                filters.append(f"{name} LIKE ?")
-                params.append(f"%{val}%")
-            else:
-                filters.append(f"{name} {op} ?")
-                params.append(val)
-
-where = f"WHERE {' AND '.join(filters)}" if filters else ""
-df = read_table(conn, tabla, where, tuple(params))
-
-c1, c2 = st.columns([3,1])
-with c1:
-    st.caption(f"Registros encontrados: {len(df)}")
-with c2:
-    # Exportar a Excel
-    excel_buf = BytesIO()
-    with pd.ExcelWriter(excel_buf, engine="xlsxwriter") as writer:
-        df.to_excel(writer, index=False, sheet_name="datos")
-    st.download_button(
-        "⬇️ Exportar a Excel",
-        data=excel_buf.getvalue(),
-        file_name=f"{tabla}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        use_container_width=True
+DEFAULT_SEARCH_URL = (
+    "https://registrosanitario.ispch.gob.cl/RegistroSanitario/Resultado"
+)
+DEFAULT_QUERY_PARAM = "numeroRegistro"
+REGEX_REGISTRO = re.compile(r"^F-\d{5}/\d{2}$", re.IGNORECASE)
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     )
+}
 
-st.dataframe(df, use_container_width=True, height=380)
+# ----------------- UTILIDADES -----------------
 
-st.divider()
+def parse_registro_list(raw_input: str) -> Tuple[List[str], List[str]]:
+    """Separa la entrada libre en registros válidos e inválidos.
 
-# ----------------- NUEVA LÍNEA -----------------
-st.subheader("➕ Agregar nueva fila")
-with st.form("form_insert", clear_on_submit=True):
-    new_values = {}
-    for col in schema:
-        # Saltar PK autoincrement
-        if col["pk"] and "INT" in col["type"]:
+    Devuelve una tupla (validos, invalidos) en el mismo orden de aparición.
+    """
+
+    registros: List[str] = []
+    invalidos: List[str] = []
+    for linea in raw_input.replace(",", "\n").splitlines():
+        numero = linea.strip().upper()
+        if not numero:
             continue
-        widget = guess_widget(col)
-        label = f"{col['name']} ({col['type']})"
-        if widget == "int":
-            new_values[col["name"]] = st.number_input(label, step=1, format="%d")
-        elif widget == "float":
-            new_values[col["name"]] = st.number_input(label)
-        elif widget == "date":
-            new_values[col["name"]] = st.date_input(label)
-        elif widget == "bool":
-            new_values[col["name"]] = st.checkbox(label, value=False)
-        elif widget == "textarea":
-            new_values[col["name"]] = st.text_area(label)
+        if REGEX_REGISTRO.match(numero):
+            registros.append(numero)
         else:
-            new_values[col["name"]] = st.text_input(label)
-    btn_add = st.form_submit_button("Guardar nueva fila", use_container_width=True)
+            invalidos.append(numero)
+    # eliminar duplicados preservando orden
+    vistos = set()
+    dedup: List[str] = []
+    for num in registros:
+        if num not in vistos:
+            dedup.append(num)
+            vistos.add(num)
+    return dedup, invalidos
 
-if btn_add:
-    fields = []
-    vals = []
-    ph = []
-    for k, v in new_values.items():
-        fields.append(k)
-        vals.append(to_sql_value(v))
-        ph.append("?")
-    sql = f"INSERT INTO {tabla} ({', '.join(fields)}) VALUES ({', '.join(ph)})"
+
+def extraer_datos(html: str) -> Dict[str, str]:
+    """Intenta extraer pares clave/valor desde tablas o listas de definición.
+
+    La estructura del sitio del ISP puede cambiar, por lo que se usa un
+    recolector flexible que busca filas con dos celdas (clave y valor) o
+    elementos <dt>/<dd>.
+    """
+
+    soup = BeautifulSoup(html, "html.parser")
+    data: Dict[str, str] = {}
+
+    for table in soup.find_all("table"):
+        for row in table.find_all("tr"):
+            cells = row.find_all(["th", "td"])
+            if len(cells) < 2:
+                continue
+            key = cells[0].get_text(" ", strip=True)
+            value = " ".join(c.get_text(" ", strip=True) for c in cells[1:])
+            if key and value:
+                data[key] = value
+
+    # Buscar en listas de definición
+    for dl in soup.find_all("dl"):
+        for dt, dd in zip(dl.find_all("dt"), dl.find_all("dd")):
+            key = dt.get_text(" ", strip=True)
+            value = dd.get_text(" ", strip=True)
+            if key and value:
+                data[key] = value
+
+    return data
+
+
+@st.cache_data(show_spinner=False)
+def consultar_registro(
+    numero: str, search_url: str, query_param: str, timeout: int
+) -> Dict[str, str]:
+    """Consulta un número de registro y devuelve un diccionario con datos.
+
+    Lanza una excepción con detalle si la página no se puede obtener o no
+    contiene pares clave/valor.
+    """
+
     try:
-        conn.execute(sql, tuple(vals))
-        conn.commit()
-        st.success("✅ Fila insertada correctamente")
-        st.rerun()
-    except Exception as e:
-        st.error("Error al insertar")
-        st.exception(e)
+        respuesta = requests.get(
+            search_url,
+            params={query_param: numero},
+            headers=HEADERS,
+            timeout=timeout,
+        )
+        respuesta.raise_for_status()
+    except requests.RequestException as exc:  # pragma: no cover - manejo de red
+        raise RuntimeError(f"No se pudo obtener el registro {numero}: {exc}") from exc
 
-st.divider()
+    datos = extraer_datos(respuesta.text)
+    if not datos:
+        raise RuntimeError(
+            "La página se descargó correctamente pero no se encontraron datos "
+            "estructurados. Verifica que la URL y el nombre del parámetro "
+            "coincidan con el buscador del ISP."
+        )
 
-# ----------------- EDITOR DE LÍNEAS -----------------
-st.subheader("✏️ Editor de líneas (sobrescribe en DB)")
+    datos_ordenados = {"Número de registro": numero}
+    datos_ordenados.update(datos)
+    return datos_ordenados
 
-if df.empty:
-    st.info("No hay datos para editar.")
-else:
-    st.caption("Edita las celdas y presiona **Guardar cambios**. Las filas se identifican por la columna PK.")
-    editable_cols = [c["name"] for c in schema]
-    edited_df = st.data_editor(
-        df[editable_cols],
-        num_rows="fixed",    # edición de celdas, no agregar/eliminar filas aquí
-        use_container_width=True,
-        key="editor"
+
+def generar_excel(df: pd.DataFrame) -> bytes:
+    buffer = BytesIO()
+    with pd.ExcelWriter(buffer, engine="xlsxwriter") as writer:
+        df.to_excel(writer, index=False, sheet_name="registros")
+    return buffer.getvalue()
+
+
+# ----------------- UI -----------------
+st.title("📑 Buscador de registros sanitarios (ISP)")
+st.write(
+    "Ingresa números con formato **F-12345/67** para extraer los datos del "
+    "buscador de registros sanitarios del ISP y descargarlos en Excel."
+)
+
+with st.sidebar:
+    st.header("Ajustes de scraping")
+    search_url = st.text_input("URL de búsqueda", value=DEFAULT_SEARCH_URL)
+    query_param = st.text_input("Nombre del parámetro", value=DEFAULT_QUERY_PARAM)
+    timeout = st.slider("Tiempo de espera (segundos)", 5, 60, value=20)
+    st.caption(
+        "Si el sitio cambia, ajusta la URL o el nombre del parámetro que recibe "
+        "el número de registro (por ejemplo `NumeroRegistro` o `nroRegistro`)."
     )
 
-    def diff_rows(original: pd.DataFrame, edited: pd.DataFrame, pk_col: str):
-        changed = []
-        for _, row in edited.iterrows():
-            rid = row[pk_col] if pk_col in edited.columns else None
-            if rid is None:
-                continue
-            orig_row = original.loc[original[pk_col] == rid]
-            if orig_row.empty:
-                continue
-            orig_series = orig_row.iloc[0]
-            updates = {}
-            for col in edited.columns:
-                v_new = row[col]
-                v_old = orig_series[col]
-                # Normaliza NaN
-                if pd.isna(v_new) and pd.isna(v_old):
-                    continue
-                if str(v_new) != str(v_old):
-                    updates[col] = v_new
-            if updates:
-                changed.append((rid, updates))
-        return changed
+texto_predeterminado = "\n".join(
+    ["F-12345/23", "F-67890/24", "F-11111/21"]
+)
+texto_registros = st.text_area(
+    "Números de registro (uno por línea o separados por coma)",
+    height=150,
+    value=texto_predeterminado,
+)
 
-    if pk is None:
-        st.error("No se puede guardar cambios sin PRIMARY KEY.")
-    else:
-        changes = diff_rows(df, edited_df, pk)
-        if changes:
-            st.warning(f"Se detectaron {len(changes)} fila(s) con cambios pendientes.")
-        save = st.button("💾 Guardar cambios en la base", use_container_width=True)
-        if save:
+registros, invalidos = parse_registro_list(texto_registros)
+if invalidos:
+    st.warning(
+        "Se ignoraron los siguientes valores por no cumplir el formato F-12345/67: "
+        + ", ".join(invalidos)
+    )
+
+col1, col2 = st.columns([2, 1])
+with col1:
+    st.write(f"Registros a consultar: **{len(registros)}**")
+with col2:
+    iniciar = st.button("🔎 Consultar", use_container_width=True)
+
+resultados: List[Dict[str, str]] = []
+errores: List[Tuple[str, str]] = []
+
+if iniciar and registros:
+    with st.spinner("Consultando registros en el ISP..."):
+        for numero in registros:
             try:
-                for rid, updates in changes:
-                    # No permitir cambiar PK
-                    if pk in updates:
-                        updates.pop(pk, None)
-                    if not updates:
-                        continue
-                    set_clause = ", ".join([f"{c}=?" for c in updates.keys()])
-                    values = [to_sql_value(v) for v in updates.values()]
-                    values.append(rid)
-                    conn.execute(f"UPDATE {tabla} SET {set_clause} WHERE {pk} = ?", tuple(values))
-                conn.commit()
-                st.success("✅ Cambios guardados correctamente.")
-                st.rerun()
-            except Exception as e:
-                st.error("Error al actualizar.")
-                st.exception(e)
+                datos = consultar_registro(numero, search_url, query_param, timeout)
+                resultados.append(datos)
+            except Exception as exc:  # pragma: no cover - manejo de ejecución
+                errores.append((numero, str(exc)))
 
-# Pie
-st.caption("SQLite + Streamlit. Ajusta tipos/PK según tu tabla. El botón 'Limpiar filtros' borra el estado de filtros.")
+if resultados:
+    df_resultados = pd.DataFrame(resultados)
+    columnas = ["Número de registro"] + [
+        c for c in df_resultados.columns if c != "Número de registro"
+    ]
+    df_resultados = df_resultados[columnas]
+
+    st.subheader("Resultados")
+    st.dataframe(df_resultados, use_container_width=True, height=420)
+
+    excel_bytes = generar_excel(df_resultados)
+    st.download_button(
+        "⬇️ Descargar Excel",
+        data=excel_bytes,
+        file_name="registros_isp.xlsx",
+        mime=(
+            "application/vnd.openxmlformats-officedocument."
+            "spreadsheetml.sheet"
+        ),
+        use_container_width=True,
+    )
+
+if errores:
+    st.subheader("Registros con error")
+    for numero, msg in errores:
+        st.error(f"{numero}: {msg}")
+
+if not iniciar:
+    st.info(
+        "Escribe uno o más números de registro y presiona **Consultar**. "
+        "La aplicación descargará la información pública del ISP."
+    )
