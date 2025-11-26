@@ -1,19 +1,19 @@
-# 🎈 Blank app template
+# 📑 Buscador de registros sanitarios (ISP)
 
-A simple Streamlit app template for you to modify!
+Aplicación en Streamlit para consultar registros sanitarios del Instituto de
+Salud Pública de Chile (ISP) por número de registro con formato `F-12345/67`.
+El flujo es:
 
-[![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://blank-app-template.streamlit.app/)
+1. Pega uno o más números de registro (uno por línea o separados por comas).
+2. La aplicación descarga la página pública del ISP y extrae los datos visibles.
+3. Los resultados se muestran en tabla y pueden descargarse en Excel.
 
-### How to run it on your own machine
+## Ejecutar localmente
 
-1. Install the requirements
+```bash
+pip install -r requirements.txt
+streamlit run streamlit_app.py
+```
 
-   ```
-   $ pip install -r requirements.txt
-   ```
-
-2. Run the app
-
-   ```
-   $ streamlit run streamlit_app.py
-   ```
+En la barra lateral puedes ajustar la URL del buscador del ISP y el nombre del
+parámetro que recibe el número de registro en caso de que el sitio cambie.
